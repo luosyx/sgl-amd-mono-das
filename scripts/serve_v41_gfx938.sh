@@ -15,14 +15,17 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export SGLANG_PLUGINS=sgl_amd_mono_gfx938
 export SGLANG_DSV4_KV_LAYOUT=v4
 backend=()
+entrypoint=sglang.launch_server
 case ${1:---flydsl} in
-    --flydsl) backend=(--monokernel-backend hcu-flydsl) ;;
+    --flydsl)
+        backend=(--monokernel-backend hcu-flydsl)
+        entrypoint=sgl_amd_mono.deepseek_v41.gfx938.serve ;;
     --baseline) ;;
     *) echo "Expected --baseline or --flydsl" >&2; exit 2 ;;
 esac
 if (($#)); then shift; fi
 model=/model/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head
-exec python3 -m sglang.launch_server --model-path "${MODEL_PATH:-$model}" \
+exec python3 -m "$entrypoint" --model-path "${MODEL_PATH:-$model}" \
     --served-model-name default --tp-size 8 --ep-size 1 --language-only \
     --cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled \
     --skip-server-warmup --disable-custom-all-reduce \

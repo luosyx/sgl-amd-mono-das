@@ -51,7 +51,8 @@ workgroup per rank.
 
 In the DTK 26.04 Python 3.10 container, with `sglang-das` beside this checkout,
 install the DTK FlyDSL wheel and register the plugin. Use `MODEL_PATH` to select
-another mount of the same checkpoint.
+another mount of the same checkpoint. The launcher isolates DTK FlyDSL from
+the NVIDIA CUTLASS DSL bundled in this image, including in spawned TP workers.
 
 ```bash
 python3 -m pip install --no-deps ../wheels/flydsl-0.2.0+dtk2604*.whl
