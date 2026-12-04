@@ -73,7 +73,9 @@ curl -fsS http://127.0.0.1:10128/v1/chat/completions \
 For a decode-only profile with synthetic 64K prompt KV, start a fresh service
 in fake-transfer mode. Run the benchmark command in a second shell with the
 same DAS checkout on `PYTHONPATH`. The minimum-batch filter captures full BS8
-decode steps after request admission.
+decode steps after request admission. Send token IDs directly so the server
+receives exactly 65,536 prompt tokens per request. In the gfx938 TP8 trace,
+each full step contains 40 K1, 8 K2i and 40 K2 launches per rank.
 
 ```bash
 SGLANG_PROFILE_V2=0 SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS=8 \
@@ -83,7 +85,7 @@ SGLANG_PROFILE_V2=0 SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS=8 \
 model=/model/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head
 python3 -m sglang.bench_serving --backend sglang --port 10128 --fake-prefill \
     --model "$model" --tokenizer "$model" \
-    --dataset-name random-ids --num-prompts 8 --random-input-len 65536 \
+    --dataset-name random-ids --tokenize-prompt --num-prompts 8 --random-input-len 65536 \
     --random-output-len 10 --random-range-ratio 1.0 --request-rate inf \
     --profile --profile-by-stage --profile-stages decode --profile-num-steps 5 \
     --profile-activities CPU GPU --profile-output-dir /home/projects/deepseekv41flash/profile
