@@ -40,14 +40,15 @@ The library implements SGLang's monokernel interface ([RFC #43949](https://githu
 
 ### DeepSeek V4.1 Flash on gfx938
 
-The `hcu-flydsl` plugin serves single-request eager decode on eight gfx938
-devices with the channel-wise FP8 Flash checkpoint. Prefill uses SGLang DAS.
+The `hcu-flydsl` plugin implements eager decode for batches of 1–8 requests
+on eight gfx938 devices with the channel-wise FP8 Flash checkpoint. Prefill uses SGLang DAS.
 Each decode layer runs K1 for the attention projections and KV store, then K2
 for attention, output projection, MoE and both TP reductions. On scored index
-layers the FlyDSL K2i kernel runs between K1 and K2. At this batch size DAS
-prepares the index query and applies the top-k transform, following the same
-boundary as AMD's one-row implementation. K1 and K2 each use one 512-thread
-workgroup per rank.
+layers the FlyDSL K2i kernel runs between K1 and K2. DAS prepares the index
+query at batches of 1–4. At batches of 5–8, K1 also projects the index query,
+applies RoPE and packs FP4 queries and scales. DAS applies the top-k transform
+in both cases. K1 and K2 each launch once per layer and rank, with one
+512-thread workgroup per request.
 
 In the DTK 26.04 Python 3.10 container, with `sglang-das` beside this checkout,
 install the DTK FlyDSL wheel and register the plugin. Use `MODEL_PATH` to select
@@ -67,6 +68,25 @@ server settings. Send the following request to the running service.
 curl -fsS http://127.0.0.1:10128/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"default","messages":[{"role":"user","content":"成都有哪些景点？给我用中文简单介绍一下"}],"max_tokens":1000,"temperature":0,"stream":false}'
+```
+
+For a decode-only profile with synthetic 64K prompt KV, start a fresh service
+in fake-transfer mode. Run the benchmark command in a second shell with the
+same DAS checkout on `PYTHONPATH`. The minimum-batch filter captures full BS8
+decode steps after request admission.
+
+```bash
+SGLANG_PROFILE_V2=0 SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS=8 \
+    bash scripts/serve_v41_gfx938.sh --flydsl --context-length 66048 \
+    --disaggregation-mode decode --disaggregation-transfer-backend fake
+
+model=/model/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head
+python3 -m sglang.bench_serving --backend sglang --port 10128 --fake-prefill \
+    --model "$model" --tokenizer "$model" \
+    --dataset-name random-ids --num-prompts 8 --random-input-len 65536 \
+    --random-output-len 10 --random-range-ratio 1.0 --request-rate inf \
+    --profile --profile-by-stage --profile-stages decode --profile-num-steps 5 \
+    --profile-activities CPU GPU --profile-output-dir /home/projects/deepseekv41flash/profile
 ```
 
 For an isolated numerical check, pass the checkpoint directory to

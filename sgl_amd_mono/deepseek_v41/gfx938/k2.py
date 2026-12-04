@@ -7,6 +7,7 @@ from flydsl.expr import math as fm
 
 from .collective import reduce_partial
 from .device import (
+    SCRATCH_BYTES,
     activation_scales,
     bf,
     build_keys,
@@ -230,8 +231,25 @@ def dsv41_mono_k2_gfx938(
     top_len: fx.Int64,
     slot: fx.Int64,
     refresh: fx.Constexpr[bool],
+    rows: fx.Int32,
+    sw_row_stride: fx.Int32,
+    top_row_stride: fx.Int32,
 ):
     tid = fx.thread_idx.x
+    row = fx.Int64(fx.block_idx.x)
+    q = q + row * 8192
+    keys = keys + row * 640 * 4
+    lengths = lengths + row * 4
+    pos = pos + row * 8
+    res = res + row * 40960
+    new_res = new_res + row * 40960
+    out = out + row * 10240
+    scratch = scratch + row * SCRATCH_BYTES
+    sw_idx = sw_idx + row * sw_row_stride * 4
+    top_idx = top_idx + row * top_row_stride * 4
+    sw_len = sw_len + row * 4
+    top_len = top_len + row * 4
+    slot = slot + row * 4
     # Scratch regions are reused only after all waves finish the previous stage.
     logits = scratch
     partial = logits + 8 * 640 * 4
@@ -284,15 +302,16 @@ def dsv41_mono_k2_gfx938(
     _seam(
         res,
         hidden,
-        attn_coeff,
-        attn_coeff + 16,
-        attn_coeff + 32,
+        attn_coeff + row * 16,
+        attn_coeff + (rows + row) * 16,
+        attn_coeff + rows * 32 + row * 64,
         new_res,
         x,
         fn,
         hscale,
         hbase,
         coeff,
+        rows,
         partial,
         tid,
         True,
@@ -408,6 +427,9 @@ def launch_k2(
     slot: fx.Int64,
     refresh: fx.Constexpr[bool],
     stream: fx.Stream,
+    rows: fx.Int32 = 1,
+    sw_row_stride: fx.Int32 = 0,
+    top_row_stride: fx.Int32 = 0,
 ):
     dsv41_mono_k2_gfx938(
         q,
@@ -450,4 +472,7 @@ def launch_k2(
         top_len,
         slot,
         refresh,
-    ).launch(grid=(1, 1, 1), block=(512, 1, 1), stream=stream)
+        rows,
+        sw_row_stride,
+        top_row_stride,
+    ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)

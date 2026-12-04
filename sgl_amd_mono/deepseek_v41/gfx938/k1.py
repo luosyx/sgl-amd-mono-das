@@ -12,6 +12,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr.typing import T
 
 from .device import (
+    SCRATCH_BYTES,
     activation_scales,
     bf,
     build_keys,
@@ -90,6 +91,7 @@ def _seam(
     hscale,
     hbase,
     coeff,
+    rows,
     partial,
     tid,
     fold,
@@ -141,7 +143,7 @@ def _seam(
             t = c + c.shuffle_xor(4, 64)
             c = c / (t + t.shuffle_xor(8, 64) + fx.Float32(1e-6))
         if lane < 16:
-            store(coeff, 8 + lane, c, fx.Float32)
+            store(coeff, 8 * rows + fx.block_idx.x * 16 + lane, c, fx.Float32)
         if lane < 8:
             z = f32(partial, lane)
             logistic = fx.Float32(1) / (
@@ -150,8 +152,112 @@ def _seam(
             value = fx.Float32(
                 (lane < 4).select(logistic + fx.Float32(1e-6), logistic * fx.Float32(2))
             )
-            store(coeff, lane, value, fx.Float32)
+            index = fx.Int32(
+                (lane < 4).select(
+                    fx.block_idx.x * 4 + lane, (rows + fx.block_idx.x) * 4 + lane - 4
+                )
+            )
+            store(coeff, index, value, fx.Float32)
     fx.gpu.barrier()
+
+
+def _fp4_code(x):
+    mag = x.maximumf(-x)
+    code = (
+        fx.Int32(mag > 0.25)
+        + fx.Int32(mag >= 0.75)
+        + fx.Int32(mag > 1.25)
+        + fx.Int32(mag >= 1.75)
+        + fx.Int32(mag > 2.5)
+        + fx.Int32(mag >= 3.5)
+        + fx.Int32(mag > 5.0)
+    )
+    return code | (fx.Int32((x < 0) & (code != 0)) << 3)
+
+
+def _decode_fp4(code):
+    mag = code & 7
+    twice = fx.Int32(
+        (mag < 5).select(
+            mag, (mag == 5).select(6, (mag == 6).select(fx.Int32(8), fx.Int32(12)))
+        )
+    )
+    return fx.Float32(fx.Int32(((code & 8) != 0).select(-twice, twice))) * 0.5
+
+
+def _group_peak(a, b):
+    peak = a.maximumf(-a).maximumf(b.maximumf(-b))
+    for delta in (8, 4, 2, 1):
+        peak = peak.maximumf(peak.shuffle_xor(delta, 64))
+    return peak
+
+
+def _ceil_exp(x):
+    bits = fx.Int32(llvm.bitcast(T.i32, x.ir_value()))
+    return (bits >> 23) + fx.Int32((bits & 0x7FFFFF) != 0)
+
+
+def _power_of_two(exponent):
+    return fx.Float32(llvm.bitcast(T.f32, (exponent << 23).ir_value()))
+
+
+@flyc.jit
+def _index_query(ptrs, xq, xs, normalized, freq_row, tmp, tid):
+    # At widths 5..8 AMD includes the index Q, its FP4 packing and head weights in K1.
+    row = fx.Int64(fx.block_idx.x)
+    lane, wave = tid % 64, tid // 64
+    w, scales = load(ptrs, 0, fx.Int64), load(ptrs, 1, fx.Int64)
+    head_w = load(ptrs, 2, fx.Int64)
+    payload = load(ptrs, 3, fx.Int64) + row * 32 * 64
+    scale_out = load(ptrs, 4, fx.Int64) + row * 32 * 4
+    weights_out = load(ptrs, 5, fx.Int64) + row * 32 * 4
+    for tile in range(512):
+        channel = tile * 8 + wave
+        dot = _row_dot(xq, w, channel, 1280, lane)
+        if lane == 0:
+            store(tmp, channel, dot * (f32(xs, 0) * f32(scales, channel)), fx.BFloat16)
+    fx.gpu.barrier()
+    for group in range(4):
+        head = group * 8 + wave
+        col = head * 128 + lane * 2
+        a, b = bf(tmp, col), bf(tmp, col + 1)
+        if lane >= 32:
+            cos, sin = (
+                f32(freq_row, (lane - 32) * 2),
+                f32(freq_row, (lane - 32) * 2 + 1),
+            )
+            a, b = round_bf(a * cos - b * sin), round_bf(a * sin + b * cos)
+        fake_exp = _ceil_exp(
+            _group_peak(a, b).maximumf(fx.Float32(6 * 2.0**-126))
+            * fx.Float32(1.0 / 6.0)
+        )
+        fake_scale = _power_of_two(fake_exp)
+        a = round_bf(_decode_fp4(_fp4_code(a / fake_scale)) * fake_scale)
+        b = round_bf(_decode_fp4(_fp4_code(b / fake_scale)) * fake_scale)
+        exponent = _ceil_exp(
+            (_group_peak(a, b) / fx.Float32(6)).maximumf(fx.Float32(1e-4))
+        )
+        scale = _power_of_two(exponent)
+        store(
+            payload,
+            head * 64 + lane,
+            _fp4_code(a / scale) | (_fp4_code(b / scale) << 4),
+            fx.Uint8,
+        )
+        if lane % 16 == 0:
+            store(scale_out, head * 4 + lane // 16, exponent, fx.Uint8)
+        dot = fx.Float32(0)
+        for chunk in range(80):
+            i = chunk * 64 + lane
+            dot = dot + bf(normalized, i) * bf(head_w, head * 5120 + i)
+        dot = wave_sum(dot)
+        if lane == 0:
+            store(
+                weights_out,
+                head,
+                round_bf(round_bf(dot) * fx.Float32(1.0 / 64.0)),
+                fx.Float32,
+            )
 
 
 @flyc.kernel(known_block_size=[512, 1, 1])
@@ -191,10 +297,34 @@ def dsv41_mono_k1_gfx938(
     keys: fx.Int64,
     lengths: fx.Int64,
     prepare_keys: fx.Constexpr[bool],
+    rows: fx.Int32,
+    sw_stride: fx.Int32,
+    top_stride: fx.Int32,
+    iq_ptrs: fx.Int64,
+    fuse_iq: fx.Constexpr[bool],
 ):
     tid = fx.thread_idx.x
     lane, wave = tid % 64, tid // 64
-    # All offsets are bytes, natural aligned, sized for one token.
+    # Each workgroup owns a request. Model weights and the paged KV pool are shared.
+    row_offset = fx.Int64(fx.block_idx.x)
+    res = res + row_offset * 40960
+    pending = pending + row_offset * 10240
+    prev = prev + row_offset * 16
+    post = post + row_offset * 16
+    comb = comb + row_offset * 64
+    new_res = new_res + row_offset * 40960
+    normalized = normalized + row_offset * 10240
+    qr = qr + row_offset * 2560
+    q = q + row_offset * 8192
+    scratch = scratch + row_offset * SCRATCH_BYTES
+    pos = pos + row_offset * 8
+    slot_ptr = slot_ptr + row_offset * 4
+    sw_idx = sw_idx + row_offset * sw_stride * 4
+    top_idx = top_idx + row_offset * top_stride * 4
+    sw_len = sw_len + row_offset * 4
+    top_len = top_len + row_offset * 4
+    keys = keys + row_offset * 640 * 4
+    lengths = lengths + row_offset * 4
     partial = scratch
     collapsed = scratch + 128
     xq = collapsed + 10240
@@ -212,6 +342,7 @@ def dsv41_mono_k1_gfx938(
         hscale,
         hbase,
         coeff,
+        rows,
         partial,
         tid,
         fold,
@@ -270,6 +401,9 @@ def dsv41_mono_k1_gfx938(
             sine_term = fx.Float32((dim % 2 == 0).select(-mate * sin, mate * sin))
             store(payload + 448, dim, kv * cos + sine_term, fx.BFloat16)
 
+    if fx.const_expr(fuse_iq):
+        _index_query(iq_ptrs, xq, xs, normalized, freq_row, scratch + 32768, tid)
+
     if fx.const_expr(prepare_keys):
         build_keys(sw_idx, sw_len, top_idx, top_len, keys, lengths, tid, slot >= 0)
 
@@ -312,6 +446,11 @@ def launch_k1(
     lengths: fx.Int64,
     prepare_keys: fx.Constexpr[bool],
     stream: fx.Stream,
+    rows: fx.Int32 = 1,
+    sw_stride: fx.Int32 = 0,
+    top_stride: fx.Int32 = 0,
+    iq_ptrs: fx.Int64 = 0,
+    fuse_iq: fx.Constexpr[bool] = False,
 ):
     dsv41_mono_k1_gfx938(
         res,
@@ -349,4 +488,9 @@ def launch_k1(
         keys,
         lengths,
         prepare_keys,
-    ).launch(grid=(1, 1, 1), block=(512, 1, 1), stream=stream)
+        rows,
+        sw_stride,
+        top_stride,
+        iq_ptrs,
+        fuse_iq,
+    ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)

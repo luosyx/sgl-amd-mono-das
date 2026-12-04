@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device helpers for one-row gfx938 decode on DTK FlyDSL 0.2."""
+"""Device helpers for batched gfx938 decode on DTK FlyDSL 0.2."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr.typing import T
+
+MAX_BATCH = 8
+SCRATCH_BYTES = 100000  # per request, shared by its K1 and K2 workgroups
 
 
 def ptr(base, offset):

@@ -195,6 +195,133 @@ def check(checkpoint):
     run(False)
     run(True)
 
+    # Test distinct residuals, positions, slots and padded index-table rows.
+    # Compare the batched K1 to eight singleton launches and the fused index
+    # query/packing to DAS's unfused channel-wise FP8 and packed-FP4 path.
+    from lightop.quant import per_token_quant_fp8
+    from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope_hcu import (
+        index_q_rope_pack_weights_hcu,
+    )
+
+    with (checkpoint / "model.safetensors.index.json").open() as index:
+        ix_shard = json.load(index)["weight_map"]["layers.2.attn.indexer.wq_b.weight"]
+    with safe_open(str(checkpoint / ix_shard), framework="pt") as f:
+        stem = "layers.2.attn.indexer."
+        iw = f.get_tensor(stem + "wq_b.weight").cuda()
+        isc = f.get_tensor(stem + "wq_b.weight_scale_inv").cuda()
+        hw = f.get_tensor(stem + "weights_proj.weight").cuda()
+    dev, bf = "cuda", torch.bfloat16
+    torch.manual_seed(938)
+    res = torch.randn((8, 4, 5120), dtype=bf, device=dev)
+    pending = torch.randn((8, 5120), dtype=bf, device=dev)
+    prev, post = torch.randn((2, 8, 4), device=dev)
+    comb = torch.randn((8, 4, 4), device=dev)
+    freqs = torch.polar(
+        torch.ones((32, 32), device=dev), torch.randn((32, 32), device=dev)
+    )
+    positions = torch.arange(3, 27, 3, device=dev)
+    slots = torch.arange(3, 27, 3, device=dev, dtype=torch.int32)
+    window = torch.arange(8 * 134, dtype=torch.int32, device=dev).view(8, 134)[:, :128]
+    top = torch.arange(8 * 520, dtype=torch.int32, device=dev).view(8, 520)[:, :512]
+    win_len = torch.arange(2, 10, dtype=torch.int32, device=dev)
+    top_len = torch.arange(1, 9, dtype=torch.int32, device=dev)
+    iq = torch.empty((8, 32, 64), device=dev, dtype=torch.int8)
+    iqs = torch.empty((8, 32), device=dev, dtype=torch.int32)
+    weights = torch.empty((8, 32), device=dev)
+    iq_ptrs = torch.tensor(
+        [t.data_ptr() for t in (iw, isc, hw, iq, iqs, weights)],
+        dtype=torch.int64,
+        device=dev,
+    )
+
+    def run_rows(start, end, cache):
+        sl = slice(start, end)
+        n = end - start
+        nr = torch.empty_like(res[sl])
+        cf = torch.empty(n * 24, device=dev)
+        x = torch.empty((n, 5120), device=dev, dtype=bf)
+        qr = torch.empty((n, 1280), device=dev, dtype=bf)
+        q = torch.empty((n, 4096), device=dev, dtype=bf)
+        scratch = torch.empty((n, 100000), device=dev, dtype=torch.uint8)
+        keys = torch.full((n, 640), -1, device=dev, dtype=torch.int32)
+        lengths = torch.empty((n,), device=dev, dtype=torch.int32)
+        params = (
+            res[sl],
+            pending[sl],
+            prev[sl],
+            post[sl],
+            comb[sl],
+            fn,
+            hscale,
+            base,
+            norm,
+            a,
+            ascale,
+            b,
+            bscale,
+            qnorm,
+            knorm,
+            freqs,
+            positions[sl],
+            slots[sl],
+            cache,
+            nr,
+            cf,
+            x,
+            qr,
+            q,
+            scratch,
+        )
+        idx = (window[sl], win_len[sl], top[sl], top_len[sl], keys, lengths)
+        k1.launch_k1(
+            *(t.data_ptr() for t in params),
+            64,
+            64 * 584,
+            True,
+            *(t.data_ptr() for t in idx),
+            True,
+            torch.cuda.current_stream(),
+            n,
+            window.stride(0),
+            top.stride(0),
+            iq_ptrs.data_ptr(),
+            n > 4,
+        )
+        torch.cuda.synchronize()
+        return (
+            nr,
+            torch.cat([v.view(n, -1) for v in cf.split([n * 4, n * 4, n * 16])], 1),
+            x,
+            qr,
+            q,
+            keys,
+            lengths,
+        )
+
+    cache = torch.zeros((64 * 584,), device=dev, dtype=torch.uint8)
+    single_cache = torch.zeros_like(cache)
+    actual = run_rows(0, 8, cache)
+    serial = [run_rows(i, i + 1, single_cache) for i in range(8)]
+    for x, refs in zip(actual, zip(*serial)):
+        torch.testing.assert_close(x, torch.cat(refs), rtol=0, atol=0)
+    assert torch.equal(cache, single_cache)
+    act, sf = per_token_quant_fp8(actual[3])
+    projected = (
+        (act.float() @ iw.float().T) * (sf.reshape(8, 1) * isc.flatten())
+    ).bfloat16()
+    raw = (actual[2].float() @ hw.float().T).bfloat16()
+    expected = index_q_rope_pack_weights_hcu(
+        projected.reshape(8, 32, 128), freqs, positions, raw, 1 / 64
+    )
+    ref_iq, ref_sf, ref_w = expected
+    assert torch.equal(iqs.view(-1), ref_sf.view(-1))
+    changed = (iq.flatten() != ref_iq.flatten()).float().mean().item()
+    rel = ((weights - ref_w).norm() / ref_w.norm()).item()
+    assert changed < 0.001 and rel < 0.005, (changed, rel)
+    print(
+        f"BS8 K1 equals eight BS1 launches; index query byte mismatch fraction={changed:.6g}, head weight relative error={rel:.6g}"
+    )
+
 
 if __name__ == "__main__":
     import argparse

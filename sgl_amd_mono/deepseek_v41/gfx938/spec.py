@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ordinary one-row V4.1 Flash decode on a single gfx938 TP8 group."""
+"""Ordinary batched V4.1 Flash decode on a single gfx938 TP8 group."""
 
 from types import SimpleNamespace
 
 import torch
 from sglang.srt.monokernels.spec import (
     DeviceLimits,
+    Feature,
     MonoSpec,
     Numerics,
     NumericsKind,
@@ -17,16 +18,22 @@ from sgl_amd_mono.deepseek_v41 import HF_CONFIG
 from sgl_amd_mono.deepseek_v41.spec import _boundary_out, _Built
 
 from . import collective, k1, k2, k2i
+from .device import MAX_BATCH, SCRATCH_BYTES
 
 SGLANG_READS = {
     "srt/monokernels/spec.py": (
         "DeviceLimits",
+        "Feature",
         "MonoSpec",
         "Numerics",
         "NumericsKind",
         "Requirements",
     ),
     "srt/model_executor/cuda_graph_config.py": ("Backend",),
+    "srt/arg_groups/fields/disagg.py": (
+        "disaggregation_mode",
+        "disaggregation_transfer_backend",
+    ),
     "srt/distributed/parallel_state.py": ("get_tp_group", "cpu_group", "rank_in_group"),
     "srt/model_executor/forward_context.py": (
         "get_attn_backend",
@@ -49,6 +56,7 @@ SGLANG_READS = {
         "sparse_topk_lengths",
         "sparse_raw_indices",
         "candidate_indexer",
+        "candidate_metadata",
         "c1_indexer_metadata",
         "c2_indexer_metadata",
         "swa_page_indices",
@@ -66,6 +74,7 @@ SGLANG_READS = {
     ),
     "srt/layers/attention/dsv4/dsv41_sparse.py": (
         "wq_b",
+        "weights_proj",
         "head_weights_raw",
         "head_weight_scale",
         "rope_head_dim",
@@ -211,6 +220,14 @@ def _weights(layer, rank):
     gate, bias = m.gate.weight, m.gate.e_score_correction_bias
     if gate.shape != (384, 5120) or gate.dtype != torch.bfloat16 or bias is None:
         raise ValueError("unsupported V4.1 Flash router")
+    index_weights = None
+    if a.indexer is not None:
+        ix = a.indexer
+        iw, iws = _matrix(ix.wq_b.weight, _scale(ix.wq_b), 4096, 1280)
+        head_weights = ix.weights_proj.weight
+        if head_weights.shape != (32, 5120) or head_weights.dtype != torch.bfloat16:
+            raise ValueError("expected replicated BF16 index head weights [32, 5120]")
+        index_weights = (iw, iws, head_weights.contiguous())
     return SimpleNamespace(
         module=layer,
         a=a,
@@ -222,11 +239,12 @@ def _weights(layer, rank):
         gate=gate,
         bias=bias.float().contiguous(),
         keep=keep,
+        index_weights=index_weights,
         index=a.indexer is not None or a.compressor is not None,
     )
 
 
-def _index(layer, backend, x, qr, pos, fb):
+def _index(layer, backend, x, qr, pos, fb, fused_query):
     from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope_hcu import (
         index_q_rope_pack_weights_hcu,
     )
@@ -237,6 +255,7 @@ def _index(layer, backend, x, qr, pos, fb):
     )
 
     a = layer.a
+    rows = x.shape[0]
     if a.compressor is not None:
         backend.forward_low_ratio_sources(
             layer=a,
@@ -263,7 +282,7 @@ def _index(layer, backend, x, qr, pos, fb):
         backend, "low_ratio_identity_skip", False
     ) and low_ratio_decode_rows_are_identity(backend, fb, ratio):
         topk_transform_paged(
-            x.new_empty((1, 1), dtype=torch.float32),
+            x.new_empty((rows, 1), dtype=torch.float32),
             lens,
             table,
             pages,
@@ -271,15 +290,18 @@ def _index(layer, backend, x, qr, pos, fb):
             raw,
         )
         return
-    query, _ = ix.wq_b(qr)
-    query, scales, weights = index_q_rope_pack_weights_hcu(
-        query.view(1, 32, 128),
-        a.freqs_cis,
-        pos,
-        ix.head_weights_raw(x),
-        ix.head_weight_scale,
-        ix.rope_head_dim,
-    )
+    if fused_query is None:
+        query, _ = ix.wq_b(qr)
+        query, scales, weights = index_q_rope_pack_weights_hcu(
+            query.view(rows, 32, 128),
+            a.freqs_cis,
+            pos,
+            ix.head_weights_raw(x),
+            ix.head_weight_scale,
+            ix.rope_head_dim,
+        )
+    else:
+        query, scales, weights = fused_query
     cache = backend.token_to_kv_pool.get_index_k_with_scale_buffer(a.layer_id)
     if hasattr(backend, "low_ratio_candidate_span"):
         all_fit = low_ratio_decode_rows_fit_candidate_span(backend, fb)
@@ -287,8 +309,8 @@ def _index(layer, backend, x, qr, pos, fb):
         lengths = fb.seq_lens_cpu
         all_fit = (
             lengths is not None
-            and len(lengths) == 1
-            and int(lengths[0]) <= ix.candidate_topk_blocks * ix.candidate_block_size
+            and len(lengths) == rows
+            and max(lengths) <= ix.candidate_topk_blocks * ix.candidate_block_size
         )
     use_candidates = (ix.is_candidate_source or ix.uses_candidates) and not all_fit
     max_len = meta.max_compressed_seq_len
@@ -300,7 +322,7 @@ def _index(layer, backend, x, qr, pos, fb):
             ix.candidate_block_size,
         )
     logits = k2i.scores(
-        (query.view(1, 32, 64), scales),
+        (query.view(rows, 32, 64), scales),
         cache,
         weights,
         lens,
@@ -325,20 +347,39 @@ class Built(_Built):
         self.rank = rank
         self.generation = 0
         device = torch.device("cuda", torch.cuda.current_device())
-        self.peers = PeerBuffer(collective.NBYTES, group, rank, 8, device)
+        self.peers = PeerBuffer(MAX_BATCH * collective.NBYTES, group, rank, 8, device)
 
         def empty(shape, dtype=torch.bfloat16):
             return torch.empty(shape, device=device, dtype=dtype)
 
-        self.first = torch.tensor([1.0, 0.0, 0.0, 0.0], device=device)
-        self.zero = torch.zeros(1, device=device, dtype=torch.int32)
-        self.keys = empty(640, torch.int32)
-        self.length = empty(1, torch.int32)
-        self.res1, self.res2 = empty((1, 4, 5120)), empty((1, 4, 5120))
-        self.ac, self.fc = empty(24, torch.float32), empty(24, torch.float32)
-        self.x, self.qr, self.q = empty((1, 5120)), empty((1, 1280)), empty((1, 8, 512))
-        self.out = empty((1, 5120))
-        self.scratch = empty(100000, torch.uint8)
+        self.first = torch.tensor([1.0, 0.0, 0.0, 0.0], device=device).repeat(
+            MAX_BATCH, 1
+        )
+        self.zero = torch.zeros(MAX_BATCH, device=device, dtype=torch.int32)
+        self.keys = empty((MAX_BATCH, 640), torch.int32)
+        self.length = empty(MAX_BATCH, torch.int32)
+        self.res1, self.res2 = empty((MAX_BATCH, 4, 5120)), empty((MAX_BATCH, 4, 5120))
+        self.ac, self.fc = (
+            empty(MAX_BATCH * 24, torch.float32),
+            empty(MAX_BATCH * 24, torch.float32),
+        )
+        self.x, self.qr, self.q = (
+            empty((MAX_BATCH, 5120)),
+            empty((MAX_BATCH, 1280)),
+            empty((MAX_BATCH, 8, 512)),
+        )
+        self.out = empty((MAX_BATCH, 5120))
+        self.scratch = empty((MAX_BATCH, SCRATCH_BYTES), torch.uint8)
+        self.iq = empty((MAX_BATCH, 32, 64), torch.int8)
+        self.iqs = empty((MAX_BATCH, 32), torch.int32)
+        self.iw = empty((MAX_BATCH, 32), torch.float32)
+        for layer in layers.values():
+            if layer.index_weights is not None:
+                layer.iq_ptrs = torch.tensor(
+                    _ptrs(*layer.index_weights, self.iq, self.iqs, self.iw),
+                    device=device,
+                    dtype=torch.int64,
+                )
         self._normal_moe = None
 
     @staticmethod
@@ -369,6 +410,8 @@ class Built(_Built):
         m, a = L.module, L.a
         x, res, post, comb = pending_post
         res = res.contiguous()
+        rows = res.shape[0]
+        fuse_iq = rows > 4 and L.index_weights is not None
         if "hcu_positions" not in plan.state:
             plan.state["hcu_positions"] = (
                 positions.long().contiguous(),
@@ -399,6 +442,8 @@ class Built(_Built):
             any(t.dtype != torch.int32 for t in idx)
             or idx[0].stride(-1) != 1
             or top[0].stride(-1) != 1
+            or not idx[1].is_contiguous()
+            or not top[1].is_contiguous()
         ):
             raise ValueError(
                 "expected contiguous int32 indices within each attention row"
@@ -433,9 +478,17 @@ class Built(_Built):
             *_ptrs(*idx, self.keys, self.length),
             not L.index,
             stream,
+            rows,
+            idx[0].stride(0),
+            top[0].stride(0),
+            L.iq_ptrs.data_ptr() if fuse_iq else 0,
+            fuse_iq,
         )
         if L.index:
-            _index(L, backend, self.x, self.qr, pos, forward_batch)
+            query = (
+                (self.iq[:rows], self.iqs[:rows], self.iw[:rows]) if fuse_iq else None
+            )
+            _index(L, backend, self.x[:rows], self.qr[:rows], pos, forward_batch, query)
         self.generation += 1
         k2.launch_k2(
             *_ptrs(self.q, sw, ext, self.keys, self.length),
@@ -464,15 +517,18 @@ class Built(_Built):
             *_ptrs(self.res2, self.fc, self.out, self.scratch, *idx, slot),
             L.index,
             stream,
+            rows,
+            idx[0].stride(0),
+            top[0].stride(0),
         )
         return _boundary_out(
             m,
             defer_post,
-            self.out,
-            self.res2,
-            self.fc[4:8].view(1, 4),
-            self.fc[8:].view(1, 4, 4),
-            self.fc[:4].view(1, 4),
+            self.out[:rows],
+            self.res2[:rows],
+            self.fc[4 * rows : 8 * rows].view(rows, 4),
+            self.fc[8 * rows : 24 * rows].view(rows, 4, 4),
+            self.fc[: 4 * rows].view(rows, 4),
         )
 
 
@@ -491,6 +547,13 @@ def _config_reasons(cfg, hf_config):
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
     reasons = []
+    if cfg.disaggregation_mode not in (None, "null") and (
+        cfg.disaggregation_mode != "decode"
+        or cfg.disaggregation_transfer_backend != "fake"
+    ):
+        reasons.append(
+            "gfx938 supports disaggregation only for fake-prefill decode benchmarks"
+        )
     if cfg.cuda_graph_config.decode.backend != Backend.DISABLED:
         reasons.append(
             "gfx938 peer generations require eager decode; use --disable-cuda-graph"
@@ -513,8 +576,8 @@ def _model_reasons(model, hf_config, copies):
 
 SPEC = MonoSpec(
     name="deepseek_v41_gfx938_flydsl",
-    devices={"gfx938": DeviceLimits((1,), (8,), 1)},
-    features=frozenset(),
+    devices={"gfx938": DeviceLimits(tuple(range(1, MAX_BATCH + 1)), (8,), MAX_BATCH)},
+    features=frozenset({Feature.PD_DISAGGREGATION}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         hf_config={"model_type": "deepseek_v41"},

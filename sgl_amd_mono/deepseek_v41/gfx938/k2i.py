@@ -49,7 +49,15 @@ def dsv41_mono_k2i_gfx938(
     table_size: fx.Constexpr[int],
     page_stride: fx.Int64,
     max_len: fx.Int32,
+    table_stride: fx.Int32,
 ):
+    row = fx.Int64(fx.block_idx.y)
+    query = query + row * 32 * 64
+    scales = scales + row * 32 * 4
+    weights = weights + row * 32 * 4
+    table = table + row * table_stride * 4
+    lens = lens + row * 4
+    out = out + row * max_len * 4
     lane = fx.thread_idx.x % 64
     col = fx.block_idx.x * 4 + fx.thread_idx.x // 64
     if (col < max_len) & (col < _i32(lens, 0)):
@@ -96,6 +104,8 @@ def _launch(
     table_size: fx.Constexpr[int],
     page_stride: fx.Int64,
     max_len: fx.Int32,
+    rows: fx.Int32,
+    table_stride: fx.Int32,
     stream: fx.Stream,
 ):
     dsv41_mono_k2i_gfx938(
@@ -109,21 +119,25 @@ def _launch(
         table_size,
         page_stride,
         max_len,
-    ).launch(grid=((max_len + 3) // 4, 1, 1), block=(256, 1, 1), stream=stream)
+        table_stride,
+    ).launch(grid=((max_len + 3) // 4, rows, 1), block=(256, 1, 1), stream=stream)
 
 
 def scores(q, cache, weights, context_lens, table, max_len, table_size):
-    """Return the ordinary one-row decode logits, up to the row's device-side length."""
+    """Score each decode request up to its device-side context length."""
     query, scales = q
-    if query.shape not in ((1, 32, 64), (1, 1, 32, 64)) or query.dtype not in (
+    rows = weights.shape[0]
+    if query.shape not in ((rows, 32, 64), (rows, 1, 32, 64)) or query.dtype not in (
         torch.int8,
         torch.uint8,
     ):
-        raise ValueError("expected one query with 32 FP4 heads and 128 channels")
+        raise ValueError(
+            "expected one query per request with 32 FP4 heads and 128 channels"
+        )
     if (
-        scales.numel() != 32
+        scales.numel() != rows * 32
         or scales.dtype != torch.int32
-        or weights.shape != (1, 32)
+        or weights.shape != (rows, 32)
         or weights.dtype != torch.float32
     ):
         raise ValueError(
@@ -133,15 +147,15 @@ def scores(q, cache, weights, context_lens, table, max_len, table_size):
         table_size not in (8, 64)
         or max_len < 0
         or table.ndim != 2
-        or table.shape[0] != 1
+        or table.shape[0] != rows
         or max_len > table.shape[1] * table_size
         or table.dtype != torch.int32
     ):
         raise ValueError(
-            "expected a one-row int32 block table with 8 or 64 slots per entry"
+            "expected one int32 block-table row per request with 8 or 64 slots per entry"
         )
-    if context_lens.numel() != 1 or context_lens.dtype != torch.int32:
-        raise ValueError("expected a single int32 context length")
+    if context_lens.numel() != rows or context_lens.dtype != torch.int32:
+        raise ValueError("expected one int32 context length per request")
     if (
         any(
             x.device != query.device
@@ -156,14 +170,14 @@ def scores(q, cache, weights, context_lens, table, max_len, table_size):
     ):
         raise ValueError("expected 64 packed 68-byte index records per page")
     cache = cache.view(cache.shape[0], 4352)
-    out = torch.empty((1, max_len), dtype=torch.float32, device=query.device)
+    out = torch.empty((rows, max_len), dtype=torch.float32, device=query.device)
     if max_len:
         with torch.cuda.device(query.device):
             if (
                 not all(
-                    x.is_contiguous()
-                    for x in (query, scales, weights, table, context_lens)
+                    x.is_contiguous() for x in (query, scales, weights, context_lens)
                 )
+                or table.stride(1) != 1
                 or cache.stride(1) != 1
             ):
                 raise ValueError(
@@ -177,6 +191,8 @@ def scores(q, cache, weights, context_lens, table, max_len, table_size):
                 table_size,
                 cache.stride(0),
                 max_len,
+                rows,
+                table.stride(0),
                 torch.cuda.current_stream(),
             )
     return out

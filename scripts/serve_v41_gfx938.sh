@@ -30,5 +30,5 @@ exec python3 -m "$entrypoint" --model-path "${MODEL_PATH:-$model}" \
     --cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled \
     --skip-server-warmup --disable-custom-all-reduce \
     --moe-runner-backend triton --moe-a2a-backend none --trust-remote-code \
-    --host 0.0.0.0 --port 10128 --context-length 4096 --max-running-requests 1 \
+    --host 0.0.0.0 --port 10128 --context-length 4096 --max-running-requests 8 \
     --mem-fraction-static 0.85 "${backend[@]}" "$@"

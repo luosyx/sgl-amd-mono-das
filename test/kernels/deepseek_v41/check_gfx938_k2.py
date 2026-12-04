@@ -105,13 +105,9 @@ def check(checkpoint):
             return torch.tensor([n], device=device, dtype=torch.int32)
 
         sparse_len, window_len = count(n_extra + 1), count(n_swa)
-        keys = torch.empty(640, device=device, dtype=torch.int32)
-        length = torch.empty_like(window_len)
-        slot = count(1)
         freq = torch.polar(
             torch.ones(2, 32, device=device), torch.randn(2, 32, device=device)
         ).view(torch.float32)
-        pos = torch.tensor([1], device=device)
         res = rand((4, 5120))
         ac = rand(24, torch.float32)
         ac[8:] = torch.eye(4, device=device).flatten()
@@ -198,46 +194,87 @@ def check(checkpoint):
         world,
     )
     if world > 1:
-        peer = PeerBuffer(NBYTES, dist.group.WORLD, rank, world, device)
+        peer = PeerBuffer(8 * NBYTES, dist.group.WORLD, rank, world, device)
         addresses = peer.addresses
     else:
-        local = torch.zeros(NBYTES, device=device, dtype=torch.uint8)
+        local = torch.zeros(8 * NBYTES, device=device, dtype=torch.uint8)
         addresses = torch.tensor([local.data_ptr()], device=device)
-    newres = torch.empty_like(res)
-    coeff = torch.empty_like(ac)
-    out = torch.empty_like(x)
-    scratch = torch.empty(100000, device=device, dtype=torch.uint8)
 
-    def ptrs(*ts):
-        return tuple(t.data_ptr() for t in ts)
+    def launch(qs, rs, cs, positions, win, win_len, extra_idx, extra_len, generation):
+        rows = qs.shape[0]
+        # mHC coefficients are three contiguous planes, as consumed by the DAS glue.
+        attn_coeff = torch.cat(
+            [t.contiguous().flatten() for t in cs.split([4, 4, 16], dim=1)]
+        )
+        fc = torch.empty_like(attn_coeff)
+        newres = torch.empty_like(rs)
+        out = torch.empty((rows, 5120), device=device, dtype=torch.bfloat16)
+        scratch = torch.empty((rows, 100000), device=device, dtype=torch.uint8)
+        keys = torch.empty((rows, 640), device=device, dtype=torch.int32)
+        length = torch.empty_like(win_len)
+        slots = torch.ones_like(win_len)
 
-    k2.launch_k2(
-        *ptrs(q, swa, extra, keys, length),
-        64,
-        swa.stride(0),
-        32,
-        extra.stride(0),
-        *ptrs(sink, freq, pos),
-        512**-0.5,
-        *ptrs(wa, ws, wb, bs, res, ac, fn, hs, hb, norm, gate, bias, table, addresses),
-        rank,
-        world,
-        1,
-        *ptrs(
-            newres,
-            coeff,
-            out,
-            scratch,
-            window_slots,
-            window_len,
-            sparse_slots,
-            sparse_len,
-            slot,
-        ),
-        True,
-        torch.cuda.current_stream(),
+        def ptrs(*ts):
+            return tuple(t.data_ptr() for t in ts)
+
+        k2.launch_k2(
+            *ptrs(qs, swa, extra, keys, length),
+            64,
+            swa.stride(0),
+            32,
+            extra.stride(0),
+            *ptrs(sink, freq, positions),
+            512**-0.5,
+            *ptrs(
+                wa,
+                ws,
+                wb,
+                bs,
+                rs,
+                attn_coeff,
+                fn,
+                hs,
+                hb,
+                norm,
+                gate,
+                bias,
+                table,
+                addresses,
+            ),
+            rank,
+            world,
+            generation,
+            *ptrs(newres, fc, out, scratch, win, win_len, extra_idx, extra_len, slots),
+            True,
+            torch.cuda.current_stream(),
+            rows,
+            win.stride(0),
+            extra_idx.stride(0),
+        )
+        torch.cuda.synchronize()
+        pieces = fc.split([rows * 4, rows * 4, rows * 16])
+        return newres, torch.cat([v.view(rows, -1) for v in pieces], 1), out
+
+    qs = torch.stack([q.roll(i * 64) for i in range(8)])
+    rs = torch.stack([res.roll(i * 107, dims=-1) for i in range(8)])
+    cs = torch.stack([ac.roll(i % 4) for i in range(8)])
+    positions = torch.arange(1, 9, device=device) % 2
+    win = window_slots.repeat(8, 1)
+    extra_idx = sparse_slots.repeat(8, 1)
+    win_len = (
+        window_len.expand(8).contiguous()
+        - torch.arange(8, device=device, dtype=torch.int32) % 3
     )
-    torch.cuda.synchronize()
+    extra_len = (
+        sparse_len.expand(8).contiguous()
+        - torch.arange(8, device=device, dtype=torch.int32) % 2
+    )
+    args = (qs, rs, cs, positions, win, win_len, extra_idx, extra_len)
+    singles = [launch(*(t[i : i + 1] for t in args), i + 1) for i in range(8)]
+    batched = launch(*args, 9)
+    for got, refs in zip(batched, zip(*singles)):
+        torch.testing.assert_close(got, torch.cat(refs), rtol=0, atol=0)
+    newres, _, out = (v[0] for v in batched)
 
     def relative(actual, expected):
         return (
@@ -247,7 +284,7 @@ def check(checkpoint):
     res_error = relative(newres, ref_res)
     ffn_error = relative(out, ref_out)
     print(
-        f"rank {rank}/{world} real experts {chosen} residual rel={res_error:.6g} FFN rel={ffn_error:.6g}",
+        f"rank {rank}/{world} BS8 equals eight BS1 launches; real experts {chosen} residual rel={res_error:.6g} FFN rel={ffn_error:.6g}",
         flush=True,
     )
     assert res_error < 0.005 and ffn_error < 0.015

@@ -32,7 +32,7 @@ def _ready(addr):
 
 @flyc.jit
 def reduce_partial(partial, addresses, rank, tp, phase, generation, tid):
-    offset = phase * REGION
+    offset = fx.Int64(fx.block_idx.x) * NBYTES + phase * REGION
     local = load(addresses, rank, fx.Int64) + offset
     for tile in range(10):
         i = tile * 512 + tid
