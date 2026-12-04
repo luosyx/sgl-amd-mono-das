@@ -110,12 +110,16 @@ def test_every_sglang_import_is_declared(path):
 
 @pytest.mark.parametrize("path", READERS, ids=_id)
 def test_sglang_provides_what_the_plugin_reads(path):
+    if path.is_relative_to(PACKAGE / "deepseek_v41/gfx938") and not (ROOT / "srt/models/hcu").is_dir():
+        pytest.skip("the gfx938 backend uses the SGLang DAS HCU runtime")
     missing = []
     for pattern, names in _declared(path).items():
         files = _files(pattern)
         assert files, f"{_id(path)}: no file matches {pattern}"
         provided = frozenset().union(*map(_provided, files))
-        missing += [f"{pattern}: {n}" for n in names if n not in provided]
+        # The upstream and DAS interfaces can expose the same operation under
+        # different names (for example, mhc_combine and hc_combine).
+        missing += [f"{pattern}: {n}" for n in names if provided.isdisjoint(n.split("|"))]
     assert not missing, (
         f"SGLang no longer provides what {_id(path)} reads; repair it and its "
         "SGLANG_READS:\n  " + "\n  ".join(missing)

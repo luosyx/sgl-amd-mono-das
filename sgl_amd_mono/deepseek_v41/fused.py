@@ -14,7 +14,7 @@ ENV = "SGLANG_AMD_MONO_DSV41_FUSED_POST"
 
 # by file under sglang/ (test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/ops/layernorm/mhc.py": ("mhc_combine",),
+    "kernels/ops/layernorm/mhc.py": ("mhc_combine|hc_combine",),
     # the gate _post_gate_kernel reproduces
     "kernels/ops/embeddings/engram_gate.py": ("_engram_gate_kernel",),
     "srt/layers/engram.py": (
@@ -163,18 +163,26 @@ def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
+def combine_streams(residual, pre, hc: int):
+    """Combine the residual with the installed SGLang implementation."""
+    import sglang.kernels.ops.layernorm.mhc as mhc
+
+    combine = getattr(mhc, "mhc_combine", None)
+    if combine is None:
+        combine = mhc.hc_combine
+    return combine(residual.flatten(1), pre, hc, residual.dtype)
+
+
 def post_combine(layer, pending, pre, hc: int):
     """(the streams the owed post (x, residual, post, comb) of ``layer`` settles, their
     ``mhc_combine`` by ``pre``), in one launch where it agrees."""
-    from sglang.kernels.ops.layernorm.mhc import mhc_combine
-
     from sgl_amd_mono.deepseek_v41.glue import agreed
 
     x, residual, post, comb = pending
 
     def separate():
         out = layer.hc_post(x, residual, post, comb)
-        return out, mhc_combine(out.flatten(1), pre, hc, out.dtype)
+        return out, combine_streams(out, pre, hc)
 
     def why():
         got = _post_combine(x, residual, post, comb, pre)

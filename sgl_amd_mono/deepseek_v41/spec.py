@@ -126,7 +126,7 @@ SGLANG_READS = {
         "rocm_router_gemv_split_k(w)",
     ),
     "srt/layers/attention/dsv4/unified_kv_gate.py": ("is_unified_kv_triton",),
-    "kernels/ops/layernorm/mhc.py": ("hc_broadcast", "mhc_combine"),
+    "kernels/ops/layernorm/mhc.py": ("hc_broadcast",),
     "kernels/ops/layernorm/mhc_boundary_hip.py": ("tensors",),
     "srt/arg_groups/fields/*.py": (
         "kv_cache_dtype",
@@ -973,7 +973,7 @@ class _Built:
     def _backbone(self, plan, input_ids, positions, forward_batch, input_embeds):
         """``DeepseekV4Model.forward``: the embedding, each layer as K1 and K2,
         SGLang's Engram writes, then the head's combine and norm."""
-        from sglang.kernels.ops.layernorm.mhc import hc_broadcast, mhc_combine
+        from sglang.kernels.ops.layernorm.mhc import hc_broadcast
 
         m = self.model
         self._warm_normal_moe()
@@ -1022,7 +1022,7 @@ class _Built:
                 # the head's combine reads every row's residual and pre
                 residual, pre = self._gather_rows([residual, pre])
             # mhc_combine widens x on load: no f32 copy first
-            combined = mhc_combine(residual.flatten(1), pre, m.hc_mult, residual.dtype)
+            combined = fused.combine_streams(residual, pre, m.hc_mult)
         else:
             residual, combined = fused.post_combine(last, pending, pre, m.hc_mult)
         pre_hc_head = residual.flatten(1)

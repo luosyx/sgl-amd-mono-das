@@ -38,6 +38,36 @@ The library implements SGLang's monokernel interface ([RFC #43949](https://githu
 
 ## Quick Start
 
+### DeepSeek V4.1 Flash on gfx938
+
+The `hcu-flydsl` plugin serves single-request eager decode on eight gfx938
+devices with the channel-wise FP8 Flash checkpoint. Prefill uses SGLang DAS.
+Each decode layer runs K1 for the attention projections and KV store, then K2
+for attention, output projection, MoE and both TP reductions. On scored index
+layers the FlyDSL K2i kernel runs between K1 and K2. At this batch size DAS
+prepares the index query and applies the top-k transform, following the same
+boundary as AMD's one-row implementation. K1 and K2 each use one 512-thread
+workgroup per rank.
+
+In the DTK 26.04 Python 3.10 container, with `sglang-das` beside this checkout,
+install the DTK FlyDSL wheel and register the plugin. Use `MODEL_PATH` to select
+another mount of the same checkpoint.
+
+```bash
+python3 -m pip install --no-deps ../wheels/flydsl-0.2.0+dtk2604*.whl
+python3 -m pip install --no-build-isolation --no-deps .
+bash scripts/serve_v41_gfx938.sh --flydsl
+```
+
+`--baseline` selects the DAS eager reference with the same TP8, EP1, DP1 and
+server settings. Send the following request to the running service.
+
+```bash
+curl -fsS http://127.0.0.1:10128/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"default","messages":[{"role":"user","content":"成都有哪些景点？给我用中文简单介绍一下"}],"max_tokens":1000,"temperature":0,"stream":false}'
+```
+
 ### Requirements
 
 - SGLang with the monokernel interface (`sglang.kernels.plugin_kernels.amd` and `sglang.srt.kernel_plugins.amd`) and its specs by model type (`register(..., model_type=...)`, [sgl-project/sglang#46036](https://github.com/sgl-project/sglang/pull/46036)), which tell DeepSeek-V4-Pro and V4.1 apart under their shared architecture

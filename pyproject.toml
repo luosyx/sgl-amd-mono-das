@@ -15,6 +15,7 @@ dependencies = []
 # SGLang loads the package as a general plugin, which registers its specs
 [project.entry-points."sglang.srt.plugins"]
 sgl_amd_mono = "sgl_amd_mono:register_specs"
+sgl_amd_mono_gfx938 = "sgl_amd_mono.deepseek_v41.gfx938:register"
 
 [tool.setuptools.packages.find]
 include = ["sgl_amd_mono*"]
