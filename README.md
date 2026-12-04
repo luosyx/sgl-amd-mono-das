@@ -68,6 +68,13 @@ curl -fsS http://127.0.0.1:10128/v1/chat/completions \
   -d '{"model":"default","messages":[{"role":"user","content":"成都有哪些景点？给我用中文简单介绍一下"}],"max_tokens":1000,"temperature":0,"stream":false}'
 ```
 
+For an isolated numerical check, pass the checkpoint directory to
+`test/kernels/deepseek_v41/check_gfx938_k1.py` or `check_gfx938_k2.py`.
+Run K2 under `torchrun --standalone --nproc-per-node=8` to compare all
+TP8 shards and both in-kernel reductions with the reference. The script
+reads the selected experts from layer 0 and supplies mixed sparse and
+window KV pages. `test_gfx938_k2i.py` checks FP4 scores for both table sizes.
+
 ### Requirements
 
 - SGLang with the monokernel interface (`sglang.kernels.plugin_kernels.amd` and `sglang.srt.kernel_plugins.amd`) and its specs by model type (`register(..., model_type=...)`, [sgl-project/sglang#46036](https://github.com/sgl-project/sglang/pull/46036)), which tell DeepSeek-V4-Pro and V4.1 apart under their shared architecture
